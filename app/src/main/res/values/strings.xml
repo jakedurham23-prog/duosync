@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DuoSync</string>
+    <string name="status_waiting">Waiting for the other device…</string>
+    <string name="notif_master">Controlling playback on %1$s</string>
+    <string name="notif_follower">Following %1$s</string>
+    <string name="stop">Stop sync</string>
+    <string name="start">Start sync</string>
+
+    <string name="access_title">One-time setup needed</string>
+    <string name="access_phone">Android only lets DuoSync see and control Nuvio\'s player after you allow \"Notification access\" for DuoSync. Notifications are never read.</string>
+    <string name="access_tv">This TV box has no settings screen for this. On a PC with ADB (USB debugging / network debugging turned on in Developer options), run once:\n\n%1$s\n\nNo root needed. This screen updates by itself once it\'s done.</string>
+    <string name="access_open">Open notification access settings</string>
+
+    <string name="control_title">Who controls playback</string>
+    <string name="role_master">This device is in control. Play, pause and seek here and the other device follows.</string>
+    <string name="role_follower">This device follows %1$s.</string>
+    <string name="role_none">Nobody is in control yet.</string>
+    <string name="make_master">Control from this device</string>
+
+    <string name="offset_title">Timing offset</string>
+    <string name="offset_ahead">This device\'s video runs %1$s ahead</string>
+    <string name="offset_behind">This device\'s video runs %1$s behind</string>
+    <string name="offset_zero">No offset (both copies start at the same moment)</string>
+    <string name="offset_reset">Reset</string>
+    <string name="resync">Resync now</string>
+    <string name="offset_help">Use this when the two versions don\'t line up, for example a longer intro or logo on one of them. Move it until mouths match the audio in your headphones.</string>
+
+    <string name="pair_title">Pairing</string>
+    <string name="show_code">Show pairing code (on the TV)</string>
+    <string name="scan_qr">Scan the TV\'s QR code (on the phone)</string>
+    <string name="enter_code">Enter the code instead</string>
+    <string name="forget">Forget paired device</string>
+    <string name="qr_desc">Pairing QR code</string>
+    <string name="code_help">On your phone open DuoSync and scan this, or tap \"Enter the code instead\". Valid 5 minutes.</string>
+    <string name="no_paired">Not paired with anything yet.</string>
+
+    <string name="options_title">Options</string>
+    <string name="opt_pause">Pause the controlling device while the other one buffers</string>
+    <string name="opt_remote">Let the following device\'s remote control both</string>
+    <string name="thr_tighter">Tighter</string>
+    <string name="thr_looser">Looser</string>
+</resources>

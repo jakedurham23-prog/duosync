@@ -1,0 +1,1898 @@
+From 595f7d193f48ef6a15801fd972fe540543e67a17 Mon Sep 17 00:00:00 2001
+From: DuoSync <duosync@localhost>
+Date: Fri, 18 Dec 2026 18:21:50 -0600
+Subject: [PATCH] Add DuoSync two-device playback sync
+
+---
+ .../kotlin/app/duosync/core/Crypto.kt         |  76 +++
+ .../kotlin/app/duosync/core/Link.kt           | 283 ++++++++
+ .../kotlin/app/duosync/core/Msg.kt            |  56 ++
+ .../kotlin/app/duosync/core/Node.kt           | 246 +++++++
+ .../kotlin/app/duosync/core/PhaseTracker.kt   |  48 ++
+ .../kotlin/app/duosync/core/Player.kt         |  48 ++
+ .../kotlin/app/duosync/core/SyncEngine.kt     | 623 ++++++++++++++++++
+ .../app/duosync/desktop/DuoSyncDesktop.kt     | 184 ++++++
+ .../kotlin/app/duosync/desktop/SyncWindow.kt  | 185 ++++++
+ .../desktopMain/kotlin/com/nuvio/app/Main.kt  |   3 +
+ .../features/player/PlayerEngine.desktop.kt   |  25 +
+ 11 files changed, 1777 insertions(+)
+ create mode 100644 composeApp/src/desktopMain/kotlin/app/duosync/core/Crypto.kt
+ create mode 100644 composeApp/src/desktopMain/kotlin/app/duosync/core/Link.kt
+ create mode 100644 composeApp/src/desktopMain/kotlin/app/duosync/core/Msg.kt
+ create mode 100644 composeApp/src/desktopMain/kotlin/app/duosync/core/Node.kt
+ create mode 100644 composeApp/src/desktopMain/kotlin/app/duosync/core/PhaseTracker.kt
+ create mode 100644 composeApp/src/desktopMain/kotlin/app/duosync/core/Player.kt
+ create mode 100644 composeApp/src/desktopMain/kotlin/app/duosync/core/SyncEngine.kt
+ create mode 100644 composeApp/src/desktopMain/kotlin/app/duosync/desktop/DuoSyncDesktop.kt
+ create mode 100644 composeApp/src/desktopMain/kotlin/app/duosync/desktop/SyncWindow.kt
+
+diff --git a/composeApp/src/desktopMain/kotlin/app/duosync/core/Crypto.kt b/composeApp/src/desktopMain/kotlin/app/duosync/core/Crypto.kt
+new file mode 100644
+index 0000000..08837a1
+--- /dev/null
++++ b/composeApp/src/desktopMain/kotlin/app/duosync/core/Crypto.kt
+@@ -0,0 +1,76 @@
++package app.duosync.core
++
++import java.security.MessageDigest
++import java.security.SecureRandom
++import javax.crypto.Cipher
++import javax.crypto.Mac
++import javax.crypto.spec.GCMParameterSpec
++import javax.crypto.spec.SecretKeySpec
++
++/** Small crypto helpers built only on the JDK / Android platform APIs. */
++object Crypto {
++    private val random = SecureRandom()
++
++    fun randomBytes(n: Int): ByteArray = ByteArray(n).also { random.nextBytes(it) }
++
++    fun randomHex(n: Int): String = hex(randomBytes(n))
++
++    /** Six-digit pairing code shown on the TV. */
++    fun pairingCode(): String = (100_000 + random.nextInt(900_000)).toString()
++
++    fun hmac(key: ByteArray, vararg parts: String): ByteArray {
++        val mac = Mac.getInstance("HmacSHA256")
++        mac.init(SecretKeySpec(key, "HmacSHA256"))
++        for (p in parts) {
++            mac.update(p.toByteArray(Charsets.UTF_8))
++            mac.update(0)
++        }
++        return mac.doFinal()
++    }
++
++    fun hmacHex(key: ByteArray, vararg parts: String): String = hex(hmac(key, *parts))
++
++    fun sha256(vararg parts: String): ByteArray {
++        val md = MessageDigest.getInstance("SHA-256")
++        for (p in parts) {
++            md.update(p.toByteArray(Charsets.UTF_8))
++            md.update(0)
++        }
++        return md.digest()
++    }
++
++    /** Constant-time comparison of two hex strings. */
++    fun equalsCt(a: String, b: String): Boolean =
++        MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
++
++    /** AES-GCM encrypt; returns hex(iv || ciphertext). */
++    fun seal(key: ByteArray, plain: ByteArray): String {
++        val iv = randomBytes(12)
++        val c = Cipher.getInstance("AES/GCM/NoPadding")
++        c.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key.copyOf(32), "AES"), GCMParameterSpec(128, iv))
++        return hex(iv + c.doFinal(plain))
++    }
++
++    fun open(key: ByteArray, sealedHex: String): ByteArray? = try {
++        val all = unhex(sealedHex)
++        val c = Cipher.getInstance("AES/GCM/NoPadding")
++        c.init(Cipher.DECRYPT_MODE, SecretKeySpec(key.copyOf(32), "AES"), GCMParameterSpec(128, all, 0, 12))
++        c.doFinal(all, 12, all.size - 12)
++    } catch (_: Exception) {
++        null
++    }
++
++    fun hex(b: ByteArray): String {
++        val sb = StringBuilder(b.size * 2)
++        for (x in b) {
++            val v = x.toInt() and 0xff
++            sb.append("0123456789abcdef"[v ushr 4]).append("0123456789abcdef"[v and 15])
++        }
++        return sb.toString()
++    }
++
++    fun unhex(s: String): ByteArray {
++        require(s.length % 2 == 0) { "odd hex" }
++        return ByteArray(s.length / 2) { i -> s.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
++    }
++}
+diff --git a/composeApp/src/desktopMain/kotlin/app/duosync/core/Link.kt b/composeApp/src/desktopMain/kotlin/app/duosync/core/Link.kt
+new file mode 100644
+index 0000000..1bfd8cf
+--- /dev/null
++++ b/composeApp/src/desktopMain/kotlin/app/duosync/core/Link.kt
+@@ -0,0 +1,283 @@
++package app.duosync.core
++
++import java.io.Closeable
++import java.io.IOException
++import java.io.InputStream
++import java.io.OutputStream
++import java.net.InetSocketAddress
++import java.net.ServerSocket
++import java.net.Socket
++import java.net.SocketTimeoutException
++
++/** This device's identity. */
++data class Identity(val deviceId: String, val name: String)
++
++/** A device we paired with. [secret] is a random 32-byte key agreed during pairing (hex). */
++data class Peer(val deviceId: String, val name: String, val secretHex: String, val lastHost: String = "", val lastPort: Int = 0)
++
++/** Persistence for paired devices (Android: SharedPreferences, desktop: a file). */
++interface PeerStore {
++    fun all(): List<Peer>
++    fun get(deviceId: String): Peer? = all().firstOrNull { it.deviceId == deviceId }
++    fun put(peer: Peer)
++    fun remove(deviceId: String)
++}
++
++class MemoryPeerStore : PeerStore {
++    private val map = LinkedHashMap<String, Peer>()
++    @Synchronized override fun all() = map.values.toList()
++    @Synchronized override fun put(peer: Peer) { map[peer.deviceId] = peer }
++    @Synchronized override fun remove(deviceId: String) { map.remove(deviceId) }
++}
++
++class HandshakeException(message: String) : IOException(message)
++
++/**
++ * One authenticated TCP connection. Every line after the handshake carries a sequence number and
++ * an HMAC, so other devices on the Wi-Fi can't inject play/pause/seek commands.
++ */
++class Connection private constructor(
++    private val socket: Socket,
++    val peer: Peer,
++    private val sessionKey: ByteArray,
++    private val reader: LineReader,
++    private val out: OutputStream,
++) : Closeable {
++    private var sendSeq = 0L
++    private var recvSeq = 0L
++    @Volatile var closed = false; private set
++
++    fun send(m: Msg) {
++        if (closed) return
++        val body = m.encode()
++        val line: String
++        synchronized(this) {
++            val seq = ++sendSeq
++            line = "$body&_s=$seq&_m=" + Crypto.hmacHex(sessionKey, seq.toString(), body)
++            try {
++                out.write((line + "\n").toByteArray(Charsets.UTF_8))
++                out.flush()
++            } catch (e: IOException) {
++                close()
++            }
++        }
++    }
++
++    /** Blocks for the next authenticated message; null when the connection ends. */
++    fun receive(): Msg? {
++        while (!closed) {
++            val line = try { reader.readLine() } catch (_: SocketTimeoutException) {
++                close(); return null   // peer silent for too long (it pings every 2 s)
++            } catch (_: IOException) { close(); return null } ?: run { close(); return null }
++            val sIdx = line.lastIndexOf("&_s=")
++            val mIdx = line.lastIndexOf("&_m=")
++            if (sIdx < 0 || mIdx < sIdx) { close(); return null }
++            val body = line.substring(0, sIdx)
++            val seq = line.substring(sIdx + 4, mIdx).toLongOrNull() ?: run { close(); return null }
++            val mac = line.substring(mIdx + 4)
++            if (seq <= recvSeq || !Crypto.equalsCt(mac, Crypto.hmacHex(sessionKey, seq.toString(), body))) {
++                close(); return null
++            }
++            recvSeq = seq
++            return Msg.decode(body) ?: continue
++        }
++        return null
++    }
++
++    val remoteHost: String get() = socket.inetAddress?.hostAddress ?: ""
++
++    override fun close() {
++        closed = true
++        try { socket.close() } catch (_: IOException) {}
++    }
++
++    companion object {
++        const val READ_TIMEOUT_MS = 10_000
++
++        private fun sessionKey(secret: ByteArray, sNonce: String, cNonce: String) =
++            Crypto.hmac(secret, "session", sNonce, cNonce)
++
++        /**
++         * Server side of the handshake. [pairingCode] is non-null only while the TV shows a code.
++         * Returns the connection, or throws [HandshakeException].
++         */
++        fun accept(socket: Socket, me: Identity, store: PeerStore, pairingCode: () -> String?): Connection {
++            socket.soTimeout = READ_TIMEOUT_MS
++            socket.tcpNoDelay = true
++            val reader = LineReader(socket.getInputStream())
++            val out = socket.getOutputStream()
++            fun write(m: Msg) { out.write((m.encode() + "\n").toByteArray(Charsets.UTF_8)); out.flush() }
++
++            val sNonce = Crypto.randomHex(16)
++            write(Msg.of("hello", "id" to me.deviceId, "name" to me.name, "nonce" to sNonce, "ver" to SyncEngine.PROTOCOL_VERSION))
++            val m = reader.readLine()?.let { Msg.decode(it) } ?: throw HandshakeException("no reply")
++            val cId = m["id"] ?: throw HandshakeException("no id")
++            val cName = m["name"] ?: "Device"
++            val cNonce = m["nonce"] ?: throw HandshakeException("no nonce")
++            val mac = m["mac"] ?: throw HandshakeException("no mac")
++            when (m.type) {
++                "auth" -> {
++                    val peer = store.get(cId)
++                    if (peer == null) { write(Msg.of("err", "why" to "unknown")); throw HandshakeException("unknown device $cName") }
++                    val secret = Crypto.unhex(peer.secretHex)
++                    if (!Crypto.equalsCt(mac, Crypto.hmacHex(secret, "auth", sNonce, cNonce, cId, me.deviceId))) {
++                        write(Msg.of("err", "why" to "badauth")); throw HandshakeException("bad auth from $cName")
++                    }
++                    write(Msg.of("ok", "mac" to Crypto.hmacHex(secret, "ok", sNonce, cNonce)))
++                    val updated = peer.copy(name = cName, lastHost = socket.inetAddress.hostAddress ?: "")
++                    store.put(updated)
++                    return Connection(socket, updated, sessionKey(secret, sNonce, cNonce), reader, out)
++                }
++                "pair" -> {
++                    val code = pairingCode()
++                    if (code == null) { write(Msg.of("err", "why" to "notpairing")); throw HandshakeException("not in pairing mode") }
++                    if (!Crypto.equalsCt(mac, Crypto.hmacHex(code.toByteArray(), "pair", sNonce, cNonce, cId))) {
++                        write(Msg.of("err", "why" to "badcode")); throw HandshakeException("wrong pairing code")
++                    }
++                    val secret = Crypto.randomBytes(32)
++                    val wrapKey = Crypto.sha256(code, sNonce, cNonce)
++                    write(
++                        Msg.of(
++                            "paired", "sec" to Crypto.seal(wrapKey, secret),
++                            "mac" to Crypto.hmacHex(secret, "ok", sNonce, cNonce),
++                        ),
++                    )
++                    val peer = Peer(cId, cName, Crypto.hex(secret), socket.inetAddress.hostAddress ?: "", 0)
++                    store.put(peer)
++                    return Connection(socket, peer, sessionKey(secret, sNonce, cNonce), reader, out)
++                }
++                else -> throw HandshakeException("unexpected ${m.type}")
++            }
++        }
++
++        /**
++         * Client side. Pass [pairingCode] for first-time pairing, otherwise the stored secret is used.
++         */
++        fun connect(host: String, port: Int, me: Identity, store: PeerStore, pairingCode: String? = null, timeoutMs: Int = 4_000): Connection {
++            val socket = Socket()
++            try {
++                socket.connect(InetSocketAddress(host, port), timeoutMs)
++                socket.soTimeout = READ_TIMEOUT_MS
++                socket.tcpNoDelay = true
++                val reader = LineReader(socket.getInputStream())
++                val out = socket.getOutputStream()
++                fun write(m: Msg) { out.write((m.encode() + "\n").toByteArray(Charsets.UTF_8)); out.flush() }
++
++                val hello = reader.readLine()?.let { Msg.decode(it) }
++                if (hello == null || hello.type != "hello") throw HandshakeException("not a DuoSync device")
++                val sId = hello["id"] ?: throw HandshakeException("no id")
++                val sName = hello["name"] ?: "Device"
++                val sNonce = hello["nonce"] ?: throw HandshakeException("no nonce")
++                val cNonce = Crypto.randomHex(16)
++
++                if (pairingCode != null) {
++                    write(
++                        Msg.of(
++                            "pair", "id" to me.deviceId, "name" to me.name, "nonce" to cNonce,
++                            "mac" to Crypto.hmacHex(pairingCode.toByteArray(), "pair", sNonce, cNonce, me.deviceId),
++                        ),
++                    )
++                    val r = reader.readLine()?.let { Msg.decode(it) } ?: throw HandshakeException("no reply")
++                    if (r.type == "err") throw HandshakeException(errText(r["why"]))
++                    if (r.type != "paired") throw HandshakeException("unexpected ${r.type}")
++                    val secret = Crypto.open(Crypto.sha256(pairingCode, sNonce, cNonce), r["sec"] ?: "")
++                        ?: throw HandshakeException("pairing failed")
++                    if (!Crypto.equalsCt(r["mac"] ?: "", Crypto.hmacHex(secret, "ok", sNonce, cNonce))) throw HandshakeException("pairing failed")
++                    val peer = Peer(sId, sName, Crypto.hex(secret), host, port)
++                    store.put(peer)
++                    return Connection(socket, peer, sessionKey(secret, sNonce, cNonce), reader, out)
++                }
++
++                val peer = store.get(sId) ?: throw HandshakeException("This device isn't paired yet – pair it first")
++                val secret = Crypto.unhex(peer.secretHex)
++                write(
++                    Msg.of(
++                        "auth", "id" to me.deviceId, "name" to me.name, "nonce" to cNonce,
++                        "mac" to Crypto.hmacHex(secret, "auth", sNonce, cNonce, me.deviceId, sId),
++                    ),
++                )
++                val r = reader.readLine()?.let { Msg.decode(it) } ?: throw HandshakeException("no reply")
++                if (r.type == "err") throw HandshakeException(errText(r["why"]))
++                if (r.type != "ok" || !Crypto.equalsCt(r["mac"] ?: "", Crypto.hmacHex(secret, "ok", sNonce, cNonce))) {
++                    throw HandshakeException("authentication failed")
++                }
++                val updated = peer.copy(name = sName, lastHost = host, lastPort = port)
++                store.put(updated)
++                return Connection(socket, updated, sessionKey(secret, sNonce, cNonce), reader, out)
++            } catch (e: Exception) {
++                try { socket.close() } catch (_: IOException) {}
++                throw e
++            }
++        }
++
++        private fun errText(why: String?) = when (why) {
++            "unknown" -> "The other device forgot this pairing – pair again"
++            "badauth" -> "Pairing keys don't match – pair again"
++            "notpairing" -> "The TV isn't showing a pairing code"
++            "badcode" -> "Wrong pairing code"
++            else -> "Connection refused ($why)"
++        }
++    }
++}
++
++/** Line reader with a hard length limit (no unbounded buffering from a misbehaving peer). */
++class LineReader(private val input: InputStream, private val maxLen: Int = 16_384) {
++    private val buf = ByteArray(8_192)
++    private var pos = 0
++    private var len = 0
++
++    fun readLine(): String? {
++        val line = java.io.ByteArrayOutputStream()
++        while (true) {
++            if (pos == len) {
++                len = input.read(buf)
++                pos = 0
++                if (len <= 0) return if (line.size() > 0) line.toString("UTF-8") else null
++            }
++            val b = buf[pos++]
++            if (b == '\n'.code.toByte()) return line.toString("UTF-8").trimEnd('\r')
++            line.write(b.toInt())
++            if (line.size() > maxLen) throw IOException("line too long")
++        }
++    }
++}
++
++/** Listens for the other device. The newest authenticated connection replaces any older one. */
++class LinkServer(
++    private val port: Int,
++    private val me: Identity,
++    private val store: PeerStore,
++    private val pairingCode: () -> String?,
++    private val onConnection: (Connection) -> Unit,
++    private val log: (String) -> Unit = {},
++) : Closeable {
++    @Volatile private var server: ServerSocket? = null
++    @Volatile private var running = false
++    val boundPort: Int get() = server?.localPort ?: port
++
++    fun start() {
++        running = true
++        val ss = ServerSocket()
++        ss.reuseAddress = true
++        ss.bind(InetSocketAddress(port))
++        server = ss
++        Thread({
++            while (running) {
++                val s = try { ss.accept() } catch (_: IOException) { break }
++                Thread({
++                    try {
++                        onConnection(Connection.accept(s, me, store, pairingCode))
++                    } catch (e: Exception) {
++                        log("rejected connection: ${e.message}")
++                        try { s.close() } catch (_: IOException) {}
++                    }
++                }, "duosync-handshake").apply { isDaemon = true }.start()
++            }
++        }, "duosync-accept").apply { isDaemon = true }.start()
++    }
++
++    override fun close() {
++        running = false
++        try { server?.close() } catch (_: IOException) {}
++    }
++}
+diff --git a/composeApp/src/desktopMain/kotlin/app/duosync/core/Msg.kt b/composeApp/src/desktopMain/kotlin/app/duosync/core/Msg.kt
+new file mode 100644
+index 0000000..0caf1b9
+--- /dev/null
++++ b/composeApp/src/desktopMain/kotlin/app/duosync/core/Msg.kt
+@@ -0,0 +1,56 @@
++package app.duosync.core
++
++import java.net.URLDecoder
++import java.net.URLEncoder
++
++/**
++ * One protocol message: a type plus flat string fields.
++ * Wire format: one line of URL-encoded `key=value` pairs joined by `&`.
++ * Kept dependency-free so the same code runs on Android and in Nuvio Desktop.
++ */
++class Msg(val type: String, val fields: Map<String, String> = emptyMap()) {
++
++    operator fun get(key: String): String? = fields[key]
++    fun long(key: String, default: Long = 0L): Long = fields[key]?.toLongOrNull() ?: default
++    fun double(key: String, default: Double = 0.0): Double = fields[key]?.toDoubleOrNull() ?: default
++    fun bool(key: String): Boolean = fields[key] == "1"
++
++    fun encode(): String {
++        val sb = StringBuilder("t=").append(enc(type))
++        for ((k, v) in fields) sb.append('&').append(enc(k)).append('=').append(enc(v))
++        return sb.toString()
++    }
++
++    override fun toString(): String = encode()
++
++    companion object {
++        fun of(type: String, vararg pairs: Pair<String, Any?>): Msg {
++            val map = LinkedHashMap<String, String>()
++            for ((k, v) in pairs) {
++                if (v == null) continue
++                map[k] = when (v) {
++                    is Boolean -> if (v) "1" else "0"
++                    else -> v.toString()
++                }
++            }
++            return Msg(type, map)
++        }
++
++        fun decode(line: String): Msg? {
++            if (line.isEmpty() || line.length > 16_384) return null
++            var type: String? = null
++            val map = LinkedHashMap<String, String>()
++            for (part in line.split('&')) {
++                val eq = part.indexOf('=')
++                if (eq <= 0) return null
++                val k = dec(part.substring(0, eq)) ?: return null
++                val v = dec(part.substring(eq + 1)) ?: return null
++                if (k == "t") type = v else map[k] = v
++            }
++            return type?.let { Msg(it, map) }
++        }
++
++        private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
++        private fun dec(s: String) = try { URLDecoder.decode(s, "UTF-8") } catch (_: IllegalArgumentException) { null }
++    }
++}
+diff --git a/composeApp/src/desktopMain/kotlin/app/duosync/core/Node.kt b/composeApp/src/desktopMain/kotlin/app/duosync/core/Node.kt
+new file mode 100644
+index 0000000..803ddcf
+--- /dev/null
++++ b/composeApp/src/desktopMain/kotlin/app/duosync/core/Node.kt
+@@ -0,0 +1,246 @@
++package app.duosync.core
++
++import java.io.Closeable
++import java.net.DatagramPacket
++import java.net.DatagramSocket
++import java.net.InetAddress
++import java.net.InetSocketAddress
++import java.net.NetworkInterface
++import java.util.concurrent.ConcurrentHashMap
++
++/**
++ * Everything one device runs: listener, reconnecting dialer, LAN discovery beacon, the sync engine
++ * and its tick loop. Android wraps this in a foreground service; Nuvio Desktop runs it in-process.
++ */
++class DuoSyncNode(
++    val me: Identity,
++    val store: PeerStore,
++    player: PlayerAdapter,
++    initialSettings: SyncSettings,
++    private val clock: MonoClock = MonoClock.SYSTEM,
++    private val tcpPort: Int = DEFAULT_TCP_PORT,
++    private val udpPort: Int = DEFAULT_UDP_PORT,
++    private val log: (String) -> Unit = {},
++) : Closeable {
++
++    val engine = SyncEngine(me.deviceId, player, clock, initialSettings, log)
++
++    @Volatile var onLinkError: (String) -> Unit = {}
++
++    private var server: LinkServer? = null
++    @Volatile private var active: Connection? = null
++    @Volatile private var activeInitiator = ""
++    @Volatile private var running = false
++    @Volatile private var pairing: Pair<String, Long>? = null
++    private val seenAt = ConcurrentHashMap<String, InetSocketAddress>()   // deviceId -> last beacon address
++    private val seenInfo = ConcurrentHashMap<String, Pair<String, Long>>()  // deviceId -> (name, last seen)
++
++    /** A DuoSync device announcing itself on this Wi-Fi network. */
++    data class Discovered(val deviceId: String, val name: String, val host: String, val port: Int, val paired: Boolean)
++
++    /** Devices heard in the last 10 seconds (paired or not), for the pairing screen. */
++    fun discovered(): List<Discovered> {
++        val now = clock.nowMs()
++        return seenInfo.entries.filter { now - it.value.second < 10_000 }.mapNotNull { (id, info) ->
++            val a = seenAt[id] ?: return@mapNotNull null
++            Discovered(id, info.first, a.address.hostAddress ?: "", a.port, store.get(id) != null)
++        }.sortedBy { it.name }
++    }
++
++    val connectedPeer: Peer? get() = active?.takeIf { !it.closed }?.peer
++    private var beaconSocket: DatagramSocket? = null
++
++    val isConnected: Boolean get() = active?.closed == false
++    val listenPort: Int get() = server?.boundPort ?: tcpPort
++
++    init {
++        engine.send = { m -> active?.send(m) }
++    }
++
++    fun start() {
++        if (running) return
++        running = true
++        server = LinkServer(tcpPort, me, store, ::currentPairingCode, { c -> adopt(c, initiator = c.peer.deviceId) }, log)
++            .also { it.start() }
++        startBeacon()
++        thread("duosync-tick") {
++            while (running) {
++                try { engine.tick() } catch (e: RuntimeException) { log("tick failed: $e") }
++                Thread.sleep(150)
++            }
++        }
++        thread("duosync-dialer") { dialLoop() }
++    }
++
++    /** TV side: show this code (and a QR with [pairingUri]) for five minutes. */
++    fun startPairing(): String {
++        val code = Crypto.pairingCode()
++        pairing = code to clock.nowMs() + 5 * 60_000
++        return code
++    }
++
++    fun stopPairing() { pairing = null }
++
++    fun pairingUri(code: String, host: String = localIpv4() ?: ""): String =
++        "duosync://pair?h=$host&p=$listenPort&c=$code&id=${me.deviceId}&n=" + java.net.URLEncoder.encode(me.name, "UTF-8")
++
++    private fun currentPairingCode(): String? {
++        val p = pairing ?: return null
++        if (clock.nowMs() > p.second) { pairing = null; return null }
++        return p.first
++    }
++
++    /** Phone side: pair using the code / QR shown on the TV. Blocking; call off the UI thread. */
++    fun pair(host: String, port: Int, code: String): Peer {
++        val c = Connection.connect(host, port, me, store, pairingCode = code)
++        adopt(c, initiator = me.deviceId)
++        return c.peer
++    }
++
++    fun forget(deviceId: String) {
++        store.remove(deviceId)
++        if (active?.peer?.deviceId == deviceId) active?.close()
++    }
++
++    fun disconnect() { active?.close() }
++
++    private fun adopt(c: Connection, initiator: String) {
++        synchronized(this) {
++            val cur = active
++            if (cur != null && !cur.closed) {
++                // Both sides may dial at once; keep the connection started by the smaller device id.
++                if (cur.peer.deviceId == c.peer.deviceId && activeInitiator <= initiator) {
++                    c.close(); return
++                }
++                cur.close()
++            }
++            active = c
++            activeInitiator = initiator
++        }
++        log("connected to ${c.peer.name} (${c.remoteHost})")
++        engine.onConnected(c.peer.name)
++        thread("duosync-recv") {
++            while (true) {
++                val m = c.receive() ?: break
++                try { engine.onMessage(m) } catch (e: RuntimeException) { log("message ${m.type} failed: $e") }
++            }
++            synchronized(this) { if (active === c) active = null }
++            if (active == null) {
++                log("disconnected from ${c.peer.name}")
++                engine.onDisconnected()
++            }
++        }
++    }
++
++    private fun dialLoop() {
++        var backoff = 1_000L
++        while (running) {
++            if (isConnected) { backoff = 1_000L; Thread.sleep(1_000); continue }
++            val peer = store.all().lastOrNull()
++            if (peer == null) { Thread.sleep(1_000); continue }
++            val candidates = LinkedHashSet<Pair<String, Int>>()
++            seenAt[peer.deviceId]?.let { candidates += (it.address.hostAddress ?: "") to it.port }
++            if (peer.lastHost.isNotEmpty()) candidates += peer.lastHost to (if (peer.lastPort > 0) peer.lastPort else DEFAULT_TCP_PORT)
++            var ok = false
++            for ((h, p) in candidates) {
++                if (!running || isConnected) { ok = true; break }
++                try {
++                    adopt(Connection.connect(h, p, me, store), initiator = me.deviceId)
++                    ok = true
++                    break
++                } catch (e: HandshakeException) {
++                    onLinkError(e.message ?: "handshake failed")
++                    log("dial $h:$p: ${e.message}")
++                } catch (e: Exception) {
++                    log("dial $h:$p: ${e.message}")
++                }
++            }
++            if (!ok) {
++                Thread.sleep(backoff)
++                backoff = (backoff * 2).coerceAtMost(8_000L)
++            } else backoff = 1_000L
++        }
++    }
++
++    // ----- UDP beacon: lets paired devices find each other after DHCP changes an IP address -----
++
++    private fun startBeacon() {
++        val sock = try {
++            DatagramSocket(null).apply { reuseAddress = true; broadcast = true; bind(InetSocketAddress(udpPort)) }
++        } catch (e: Exception) { log("beacon disabled: ${e.message}"); return }
++        beaconSocket = sock
++        thread("duosync-beacon-rx") {
++            val buf = ByteArray(512)
++            while (running) {
++                val pkt = DatagramPacket(buf, buf.size)
++                try { sock.receive(pkt) } catch (_: Exception) { break }
++                val parts = String(pkt.data, 0, pkt.length, Charsets.UTF_8).split('|')
++                if (parts.size >= 3 && parts[0] == "duosync1" && parts[1] != me.deviceId) {
++                    val port = parts[2].toIntOrNull() ?: continue
++                    seenAt[parts[1]] = InetSocketAddress(pkt.address, port)
++                    val name = parts.getOrNull(3)?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrNull() } ?: "Device"
++                    seenInfo[parts[1]] = name.take(60) to clock.nowMs()
++                }
++            }
++        }
++        thread("duosync-beacon-tx") {
++            while (running) {
++                val data = "duosync1|${me.deviceId}|$listenPort|${java.net.URLEncoder.encode(me.name, "UTF-8")}".toByteArray()
++                for (addr in broadcastAddresses()) {
++                    try { sock.send(DatagramPacket(data, data.size, addr, udpPort)) } catch (_: Exception) {}
++                }
++                Thread.sleep(3_000)
++            }
++        }
++    }
++
++    override fun close() {
++        running = false
++        server?.close()
++        active?.close()
++        beaconSocket?.close()
++    }
++
++    private fun thread(name: String, body: () -> Unit) =
++        Thread({ try { body() } catch (_: InterruptedException) {} }, name).apply { isDaemon = true; start() }
++
++    companion object {
++        const val DEFAULT_TCP_PORT = 47601
++        const val DEFAULT_UDP_PORT = 47602
++
++        fun broadcastAddresses(): List<InetAddress> {
++            val out = ArrayList<InetAddress>()
++            try {
++                for (ni in NetworkInterface.getNetworkInterfaces()) {
++                    if (!ni.isUp || ni.isLoopback) continue
++                    for (ia in ni.interfaceAddresses) ia.broadcast?.let { out += it }
++                }
++            } catch (_: Exception) {}
++            if (out.isEmpty()) out += InetAddress.getByName("255.255.255.255")
++            return out
++        }
++
++        /** First private IPv4 address of this device, for the pairing QR code. */
++        fun localIpv4(): String? = try {
++            NetworkInterface.getNetworkInterfaces().toList()
++                .filter { it.isUp && !it.isLoopback && !it.isVirtual }
++                .flatMap { it.inetAddresses.toList() }
++                .filterIsInstance<java.net.Inet4Address>()
++                .map { it.hostAddress }
++                .sortedBy { if (it.startsWith("192.168.") || it.startsWith("10.")) 0 else 1 }
++                .firstOrNull()
++        } catch (_: Exception) { null }
++
++        /** Parses `duosync://pair?h=…&p=…&c=…` from the QR code. */
++        fun parsePairingUri(uri: String): Triple<String, Int, String>? {
++            if (!uri.startsWith("duosync://pair?")) return null
++            val q = uri.substringAfter('?').split('&').mapNotNull {
++                val i = it.indexOf('='); if (i <= 0) null else it.substring(0, i) to java.net.URLDecoder.decode(it.substring(i + 1), "UTF-8")
++            }.toMap()
++            val h = q["h"] ?: return null
++            val p = q["p"]?.toIntOrNull() ?: return null
++            val c = q["c"] ?: return null
++            return Triple(h, p, c)
++        }
++    }
++}
+diff --git a/composeApp/src/desktopMain/kotlin/app/duosync/core/PhaseTracker.kt b/composeApp/src/desktopMain/kotlin/app/duosync/core/PhaseTracker.kt
+new file mode 100644
+index 0000000..fed893e
+--- /dev/null
++++ b/composeApp/src/desktopMain/kotlin/app/duosync/core/PhaseTracker.kt
+@@ -0,0 +1,48 @@
++package app.duosync.core
++
++/**
++ * Turns noisy position reports into a steady estimate.
++ *
++ * Media sessions publish snapshots whose position was read a little *before* the timestamp they
++ * carry (never after). While playback runs continuously, each report gives a "phase"
++ * (position − time × speed); the freshest reading is the largest phase. Taking the maximum over
++ * recent reports removes most of that random lag. Any jump, pause or buffering starts over.
++ */
++class PhaseTracker(private val window: Int = 12, private val jumpMs: Long = 600) {
++    private val phases = ArrayDeque<Double>()
++    private var lastSampleAt = Long.MIN_VALUE
++    private var lastPos = Long.MIN_VALUE
++    private var running = false
++    private var speed = 1.0
++    private var frozenPos = 0L
++
++    /** Reports seen since the last discontinuity. */
++    var samples = 0; private set
++
++    fun reset() { phases.clear(); samples = 0; lastSampleAt = Long.MIN_VALUE; lastPos = Long.MIN_VALUE }
++
++    fun update(positionMs: Long, sampledAtMs: Long, running: Boolean, speed: Double) {
++        if (sampledAtMs == lastSampleAt && positionMs == lastPos) return   // same report again
++        lastSampleAt = sampledAtMs
++        lastPos = positionMs
++        if (!running) {
++            if (this.running || frozenPos != positionMs) { this.running = false; phases.clear(); samples = 0 }
++            frozenPos = positionMs
++            samples++
++            return
++        }
++        val phase = positionMs - sampledAtMs * speed
++        val cur = phases.maxOrNull()
++        if (!this.running || speed != this.speed || (cur != null && kotlin.math.abs(phase - cur) > jumpMs)) {
++            phases.clear(); samples = 0
++        }
++        this.running = true
++        this.speed = speed
++        phases.addLast(phase)
++        while (phases.size > window) phases.removeFirst()
++        samples++
++    }
++
++    fun positionAt(nowMs: Long): Long =
++        if (!running) frozenPos else ((phases.maxOrNull() ?: 0.0) + nowMs * speed).toLong()
++}
+diff --git a/composeApp/src/desktopMain/kotlin/app/duosync/core/Player.kt b/composeApp/src/desktopMain/kotlin/app/duosync/core/Player.kt
+new file mode 100644
+index 0000000..6f42458
+--- /dev/null
++++ b/composeApp/src/desktopMain/kotlin/app/duosync/core/Player.kt
+@@ -0,0 +1,48 @@
++package app.duosync.core
++
++/** Monotonic clock in milliseconds (Android: SystemClock.elapsedRealtime, JVM: nanoTime). */
++fun interface MonoClock {
++    fun nowMs(): Long
++
++    companion object {
++        val SYSTEM = MonoClock { System.nanoTime() / 1_000_000L }
++    }
++}
++
++/**
++ * A point-in-time view of the local player, as reported by Nuvio.
++ * [positionMs] was true at local monotonic time [sampledAtMs]; while playing it advances at [speed].
++ */
++data class PlayerState(
++    val available: Boolean,
++    val positionMs: Long = 0L,
++    val sampledAtMs: Long = 0L,
++    val playing: Boolean = false,
++    val buffering: Boolean = false,
++    val ended: Boolean = false,
++    val speed: Double = 1.0,
++    val durationMs: Long = 0L,
++    val title: String = "",
++) {
++    /** Where playback is at local time [nowMs]. */
++    fun positionAt(nowMs: Long): Long =
++        if (playing && !buffering) positionMs + ((nowMs - sampledAtMs) * speed).toLong() else positionMs
++
++    companion object {
++        val NONE = PlayerState(available = false)
++    }
++}
++
++/**
++ * Bridge to the real player. Android implements this with MediaController (Nuvio's media session);
++ * Nuvio Desktop implements it directly on its mpv controller.
++ */
++interface PlayerAdapter {
++    fun state(): PlayerState
++    fun play()
++    fun pause()
++    fun seekTo(positionMs: Long)
++
++    /** Set by the engine; adapters call it whenever the player reports a change. */
++    var onChanged: (() -> Unit)?
++}
+diff --git a/composeApp/src/desktopMain/kotlin/app/duosync/core/SyncEngine.kt b/composeApp/src/desktopMain/kotlin/app/duosync/core/SyncEngine.kt
+new file mode 100644
+index 0000000..c43d554
+--- /dev/null
++++ b/composeApp/src/desktopMain/kotlin/app/duosync/core/SyncEngine.kt
+@@ -0,0 +1,623 @@
++package app.duosync.core
++
++import kotlin.math.abs
++import kotlin.math.max
++
++enum class Role { MASTER, FOLLOWER }
++
++/** User-tunable settings. Shared between the two devices with a `cfg` message. */
++data class SyncSettings(
++    /** The copy on device [aheadId] runs [offsetMs] ahead of the other device's copy (may be negative). */
++    val offsetMs: Long = 0L,
++    val aheadId: String = "",
++    /** Drift larger than this (while both play) triggers a corrective seek on the follower. */
++    val driftThresholdMs: Long = 300L,
++    /** Never correct more often than this, so a bad sample can't cause a stutter loop. */
++    val minCorrectionIntervalMs: Long = 3_000L,
++    /** Pause the master while the follower is buffering, resume when it's ready again. */
++    val pauseMasterWhileFollowerBuffers: Boolean = true,
++    /** Play/pause/seek done on the follower's own remote is forwarded to the master. */
++    val followerCanControl: Boolean = true,
++    /** Device id of the device that is master. Empty until one device takes control. */
++    val masterId: String = "",
++    /** Wall-clock time of the last change; the newer side wins when the two devices disagree. */
++    val rev: Long = 0L,
++)
++
++data class SyncStatus(
++    val connected: Boolean = false,
++    val peerName: String = "",
++    val role: Role = Role.FOLLOWER,
++    val timeSynced: Boolean = false,
++    val rttMs: Long = -1L,
++    val localPlayerFound: Boolean = false,
++    val localTitle: String = "",
++    val peerPlayerFound: Boolean = false,
++    /** Follower only: local position minus target (ms). Positive = this device is ahead. */
++    val driftMs: Long? = null,
++    val corrections: Int = 0,
++    val lastAction: String = "",
++    val settings: SyncSettings = SyncSettings(),
++)
++
++/**
++ * Transport-independent synchronisation logic.
++ *
++ * The host calls [onConnected]/[onDisconnected]/[onMessage] from the link, and [tick] about every
++ * 100–250 ms. The engine sends protocol messages through [send] and drives the local player
++ * through [player].
++ */
++class SyncEngine(
++    private val deviceId: String,
++    private val player: PlayerAdapter,
++    private val clock: MonoClock = MonoClock.SYSTEM,
++    initialSettings: SyncSettings = SyncSettings(),
++    private val log: (String) -> Unit = {},
++) {
++    @Volatile var send: (Msg) -> Unit = {}
++    @Volatile var onStatus: (SyncStatus) -> Unit = {}
++    /** Called when the peer changes shared settings, so the host can persist them. */
++    @Volatile var onSettingsChanged: (SyncSettings) -> Unit = {}
++
++    private val lock = Any()
++
++    var settings: SyncSettings = initialSettings
++        private set
++
++    val role: Role get() = if (settings.masterId == deviceId) Role.MASTER else Role.FOLLOWER
++
++    private var connected = false
++    private var peerName = ""
++    private val timeSync = TimeSync()
++
++    // ---------- master-side state ----------
++    private var epoch = 0L
++    private var lastSentState: PlayerState? = null
++    private var lastStateSentAt = 0L
++    private var peerStatus: Msg? = null
++    private var peerBufferingSince = -1L
++    private var autoPausedForPeer = false
++    private var peerReadySince = -1L
++
++    // ---------- follower-side state ----------
++    private class MasterState(
++        val positionMs: Long,
++        val sampledLocalMs: Long,
++        val playing: Boolean,
++        val buffering: Boolean,
++        val ended: Boolean,
++        val speed: Double,
++        val epoch: Long,
++        val title: String,
++        val available: Boolean,
++    ) {
++        fun positionAt(nowMs: Long): Long =
++            if (playing && !buffering) positionMs + ((nowMs - sampledLocalMs) * speed).toLong() else positionMs
++    }
++
++    private var master: MasterState? = null
++    private val masterTrack = PhaseTracker()
++    private val localTrack = PhaseTracker()
++    private var cooldownUntil = 0L
++    private var lastCommandAt = -1_000_000L   // last command this engine sent to the local player
++    private var lastCommandKind = ""           // "play" | "pause" | "seek"
++    private var lastCorrectionAt = -1_000_000L
++    private var corrections = 0
++    private var lastAction = ""
++    private var seekLeadMs = 120L      // learned: how far ahead to aim a seek while playing
++    private var startLeadMs = 150L     // learned: how far ahead to aim before resuming
++    private var pendingLearn: Pending? = null
++    private var expectLocal: PlayerState? = null   // for detecting user actions on the follower
++    private var expectLocalAt = 0L
++    private var bufferedSinceExpect = false
++    private var lastFollowerStatusAt = 0L
++    private var lastReportedBuffering: Boolean? = null
++    private var lastDrift: Long? = null
++    private var refineAllowed = false
++
++    private class Pending(val kind: String, val checkAfterMs: Long, val refinable: Boolean = true)
++
++    init {
++        player.onChanged = { onPlayerChanged() }
++    }
++
++    // ================= public API =================
++
++    fun onConnected(peerName: String) = synchronized(lock) {
++        connected = true
++        this.peerName = peerName
++        timeSync.reset()
++        master = null
++        masterTrack.reset()
++        localTrack.reset()
++        peerStatus = null
++        autoPausedForPeer = false
++        expectLocal = null
++        lastSentState = null
++        sendCfg()
++        timeSync.startBurst(clock.nowMs())
++        publish()
++    }
++
++    fun onDisconnected() = synchronized(lock) {
++        connected = false
++        master = null
++        peerStatus = null
++        if (autoPausedForPeer) {
++            // Don't leave the master stuck paused because the other device vanished.
++            autoPausedForPeer = false
++            player.play()
++            lastAction = "Peer disconnected – resumed playback"
++        }
++        publish()
++    }
++
++    fun updateSettings(changed: SyncSettings) = synchronized(lock) {
++        val newSettings = changed.copy(rev = maxOf(System.currentTimeMillis(), settings.rev + 1))
++        val roleChanged = newSettings.masterId != settings.masterId
++        settings = newSettings
++        onSettingsChanged(newSettings)
++        if (roleChanged) resetRoleState()
++        if (connected) sendCfg()
++        publish()
++    }
++
++    fun becomeMaster() = updateSettings(settings.copy(masterId = deviceId))
++
++    /** Offset as seen from this device: how far this device's copy is ahead of the other one. */
++    fun localOffsetMs(): Long = synchronized(lock) {
++        if (settings.aheadId.isEmpty() || settings.aheadId == deviceId) settings.offsetMs else -settings.offsetMs
++    }
++
++    /** Shift this device's copy forward (+) or backward (−) relative to the other device. */
++    fun adjustOffset(deltaMs: Long) = synchronized(lock) {
++        val s = settings
++        updateSettings(
++            if (s.aheadId.isEmpty() || s.aheadId == deviceId) s.copy(aheadId = deviceId, offsetMs = s.offsetMs + deltaMs)
++            else s.copy(offsetMs = s.offsetMs - deltaMs),
++        )
++    }
++
++    fun setLocalOffset(ms: Long) = adjustOffset(ms - localOffsetMs())
++
++    /** Offset the follower adds to the master position. */
++    private fun followerOffset(): Long =
++        if (settings.aheadId.isEmpty() || settings.aheadId == deviceId) settings.offsetMs else -settings.offsetMs
++
++    /** Force an immediate resync of the follower (e.g. after changing the offset). */
++    fun resyncNow() = synchronized(lock) {
++        if (role == Role.FOLLOWER) {
++            cooldownUntil = 0
++            lastCorrectionAt = -1_000_000L
++            followerControl(force = true)
++        } else if (connected) {
++            send(Msg.of("resync"))
++        }
++    }
++
++    fun onMessage(m: Msg) = synchronized(lock) {
++        val now = clock.nowMs()
++        when (m.type) {
++            "ping" -> send(Msg.of("pong", "id" to m["id"], "t0" to m["t0"], "t1" to now, "t2" to clock.nowMs()))
++            "pong" -> timeSync.onPong(m.long("t0"), m.long("t1"), m.long("t2"), now)
++            "cfg" -> applyRemoteCfg(m)
++            "st" -> onMasterState(m, now)
++            "fs" -> onFollowerStatus(m, now)
++            "cmd" -> onFollowerCommand(m)
++            "resync" -> {
++                if (role == Role.FOLLOWER) {
++                    cooldownUntil = 0
++                    lastCorrectionAt = -1_000_000L
++                }
++            }
++        }
++        tickLocked(now)
++    }
++
++    fun tick() = synchronized(lock) { tickLocked(clock.nowMs()) }
++
++    fun status(): SyncStatus = synchronized(lock) { buildStatus() }
++
++    /** Diagnostics: (estimated local position, estimated master position) right now. */
++    fun estimates(): Pair<Long, Long> = synchronized(lock) { val n = clock.nowMs(); localTrack.positionAt(n) to masterTrack.positionAt(n) }
++
++    // ================= internals =================
++
++    private fun resetRoleState() {
++        master = null
++        masterTrack.reset()
++        localTrack.reset()
++        autoPausedForPeer = false
++        expectLocal = null
++        pendingLearn = null
++        lastSentState = null
++        cooldownUntil = 0
++    }
++
++    private fun sendCfg() {
++        val s = settings
++        send(
++            Msg.of(
++                "cfg",
++                "master" to s.masterId, "off" to s.offsetMs, "ahead" to s.aheadId, "thr" to s.driftThresholdMs,
++                "mci" to s.minCorrectionIntervalMs, "pfb" to s.pauseMasterWhileFollowerBuffers,
++                "fcc" to s.followerCanControl, "rev" to s.rev, "from" to deviceId, "ver" to PROTOCOL_VERSION,
++            ),
++        )
++    }
++
++    private fun applyRemoteCfg(m: Msg) {
++        val remoteRev = m.long("rev")
++        val remoteWins = remoteRev > settings.rev ||
++            (remoteRev == settings.rev && (m["from"] ?: "") < deviceId)
++        if (!remoteWins) {
++            if (remoteRev < settings.rev) sendCfg()   // peer is behind: tell it our newer settings
++            return
++        }
++        val s = settings.copy(
++            rev = remoteRev,
++            masterId = m["master"]?.takeIf { it.isNotEmpty() } ?: settings.masterId,
++            offsetMs = m.long("off", settings.offsetMs),
++            aheadId = m["ahead"] ?: settings.aheadId,
++            driftThresholdMs = m.long("thr", settings.driftThresholdMs),
++            minCorrectionIntervalMs = m.long("mci", settings.minCorrectionIntervalMs),
++            pauseMasterWhileFollowerBuffers = m["pfb"]?.let { it == "1" } ?: settings.pauseMasterWhileFollowerBuffers,
++            followerCanControl = m["fcc"]?.let { it == "1" } ?: settings.followerCanControl,
++        )
++        if (s != settings) {
++            val roleChanged = s.masterId != settings.masterId
++            settings = s
++            if (roleChanged) resetRoleState()
++            if (role == Role.FOLLOWER) { cooldownUntil = 0; lastCorrectionAt = -1_000_000L }
++            onSettingsChanged(s)
++        }
++    }
++
++    private fun onPlayerChanged() = synchronized(lock) {
++        val now = clock.nowMs()
++        if (role == Role.MASTER) masterMaybeSendState(now, force = false) else tickLocked(now)
++        publish()
++    }
++
++    private fun tickLocked(now: Long) {
++        if (connected) {
++            timeSync.maybePing(now)?.let { send(it) }
++            if (role == Role.MASTER) masterTick(now) else followerControl(force = false)
++        }
++        publish()
++    }
++
++    // ----- master -----
++
++    private fun masterTick(now: Long) {
++        masterMaybeSendState(now, force = false)
++        val s = settings
++        val ps = peerStatus ?: return
++        // Only when the follower is stuck while it should be playing, not for a quick seek while paused.
++        // Buffering right after the follower's own seek is expected and short; give it longer.
++        val peerBuffering = ps.bool("bf") && ps.bool("av") && ps.bool("pl")
++        if (peerBuffering) {
++            peerReadySince = -1
++            if (peerBufferingSince < 0) peerBufferingSince = now
++            val st = player.state()
++            val patience = if (ps.bool("sb")) 5_000 else 800
++            if (s.pauseMasterWhileFollowerBuffers && !autoPausedForPeer && st.playing && !st.buffering &&
++                now - peerBufferingSince > patience
++            ) {
++                autoPausedForPeer = true
++                player.pause()
++                lastAction = "Paused while $peerName buffers"
++                log(lastAction)
++                masterMaybeSendState(now, force = true)
++            }
++        } else {
++            peerBufferingSince = -1
++            if (autoPausedForPeer) {
++                if (peerReadySince < 0) peerReadySince = now
++                if (now - peerReadySince > 1_000) {
++                    autoPausedForPeer = false
++                    player.play()
++                    lastAction = "$peerName ready – resumed"
++                    log(lastAction)
++                }
++            }
++        }
++    }
++
++    private fun masterMaybeSendState(now: Long, force: Boolean) {
++        if (!connected) return
++        val st = player.state()
++        val prev = lastSentState
++        val discrete = prev == null || prev.available != st.available || prev.playing != st.playing ||
++            prev.buffering != st.buffering || prev.ended != st.ended || prev.title != st.title ||
++            abs(st.positionAt(now) - prev.positionAt(now)) > 1_500
++        // Users acting on the master directly cancel an automatic pause.
++        if (autoPausedForPeer && prev != null && st.playing && !prev.playing) autoPausedForPeer = false
++        if (discrete) epoch++
++        if (!force && !discrete && now - lastStateSentAt < 1_000) return
++        lastSentState = st
++        lastStateSentAt = now
++        send(
++            Msg.of(
++                "st",
++                "av" to st.available, "pos" to st.positionMs, "at" to st.sampledAtMs,
++                "pl" to st.playing, "bf" to st.buffering, "end" to st.ended, "sp" to st.speed,
++                "ep" to epoch, "ti" to st.title.take(120), "dur" to st.durationMs,
++            ),
++        )
++    }
++
++    private fun onFollowerStatus(m: Msg, now: Long) {
++        peerStatus = m
++    }
++
++    private fun onFollowerCommand(m: Msg) {
++        if (role != Role.MASTER || !settings.followerCanControl) return
++        when (m["a"]) {
++            "play" -> { player.play(); lastAction = "$peerName pressed play" }
++            "pause" -> { player.pause(); lastAction = "$peerName pressed pause" }
++            "seek" -> {
++                val pos = max(0L, m.long("pos"))
++                player.seekTo(pos)
++                lastAction = "$peerName seeked to ${fmt(pos)}"
++            }
++        }
++        autoPausedForPeer = false
++        log(lastAction)
++    }
++
++    // ----- follower -----
++
++    private fun onMasterState(m: Msg, now: Long) {
++        if (role != Role.FOLLOWER) return
++        val theta = timeSync.offsetMs ?: return  // can't map master clock yet
++        val prevEpoch = master?.epoch
++        master = MasterState(
++            positionMs = m.long("pos"),
++            sampledLocalMs = m.long("at") - theta,
++            playing = m.bool("pl"),
++            buffering = m.bool("bf"),
++            ended = m.bool("end"),
++            speed = m.double("sp", 1.0),
++            epoch = m.long("ep"),
++            title = m["ti"] ?: "",
++            available = m.bool("av"),
++        )
++        val ms = master!!
++        masterTrack.update(ms.positionMs, ms.sampledLocalMs, ms.playing && !ms.buffering && !ms.ended, ms.speed)
++        if (prevEpoch != null && prevEpoch != ms.epoch) {
++            // The master just played/paused/seeked: react immediately, ignore cooldowns.
++            cooldownUntil = 0
++            lastCorrectionAt = -1_000_000L
++        }
++    }
++
++    private fun followerControl(force: Boolean) {
++        val now = clock.nowMs()
++        val local = player.state()
++        reportFollowerStatus(now, local)
++        val ms = master
++        if (ms == null || !local.available || !ms.available) { lastDrift = null; return }
++
++        localTrack.update(local.positionMs, local.sampledAtMs, local.playing && !local.buffering, local.speed)
++        if (detectUserAction(now, local, ms)) return
++        if (!force && now < cooldownUntil) return
++
++        learnFromLastCommand(now, local, ms)
++
++        val target = max(0L, masterTrack.positionAt(now) + followerOffset())
++        val localPos = localTrack.positionAt(now)
++        // Fine corrections need at least two reports from each side since the last jump.
++        val confident = localTrack.samples >= 2 && masterTrack.samples >= 2
++        val diff = localPos - target
++        lastDrift = diff
++        val masterRunning = ms.playing && !ms.buffering && !ms.ended
++
++        if (!masterRunning) {
++            if (local.playing && !local.buffering) {
++                command(now, "pause", 500) { player.pause() }
++                return
++            }
++            if (!local.playing && abs(diff) > 200) {
++                command(now, "seek ${fmt(target)} (paused)", 900) { player.seekTo(target) }
++            }
++            return
++        }
++
++        if (local.buffering) return  // wait for our own buffer; master is told via `fs`
++
++        if (!local.playing) {
++            // Already parked at the right spot (we paused with the master): just resume; a seek
++            // here would only add buffering. Otherwise jump ahead by the learned start-up time.
++            if (abs(diff) <= 400) {
++                command(now, "resume", 1_500) { player.play() }
++            } else {
++                val aim = target + startLeadMs
++                player.seekTo(aim)
++                command(now, "play from ${fmt(aim)}", 1_500) { player.play() }
++            }
++            pendingLearn = Pending("start", now + 1_500)
++            return
++        }
++
++        val sinceCorrection = now - lastCorrectionAt
++        // Right after a start or seek we know the lead estimate was imperfect: allow one finer
++        // correction. Otherwise only correct real drift, and not too often.
++        if (!confident) return
++        val limit = if (refineAllowed) REFINE_THRESHOLD_MS else settings.driftThresholdMs
++        if (refineAllowed && abs(diff) <= REFINE_THRESHOLD_MS) refineAllowed = false
++        if (abs(diff) > limit && (force || refineAllowed || sinceCorrection >= settings.minCorrectionIntervalMs)) {
++            refineAllowed = false
++            val aim = target + seekLeadMs
++            corrections++
++            lastCorrectionAt = now
++            command(now, "corrected ${signed(diff)}", 1_500) { player.seekTo(aim) }
++            pendingLearn = Pending("seek", now + 1_500, refinable = abs(diff) > settings.driftThresholdMs)
++        }
++    }
++
++    /** After a seek-while-playing or a resume, see how far off we landed and adapt the lead time. */
++    private fun learnFromLastCommand(now: Long, local: PlayerState, ms: MasterState) {
++        val p = pendingLearn ?: return
++        if (now < p.checkAfterMs) return
++        if (localTrack.samples < 2 || masterTrack.samples < 2) {
++            if (now < p.checkAfterMs + 6_000) return   // wait for trustworthy readings
++            pendingLearn = null; return
++        }
++        pendingLearn = null
++        if (!local.playing || local.buffering || !ms.playing || ms.buffering) return
++        val residual = localTrack.positionAt(now) - (masterTrack.positionAt(now) + followerOffset())
++        if (abs(residual) > 3_000) return
++        if (p.kind == "seek") seekLeadMs = (seekLeadMs - residual * 6 / 10).coerceIn(0L, 5_000L)
++        else startLeadMs = (startLeadMs - residual * 6 / 10).coerceIn(0L, 5_000L)
++        // seek-while-playing lands about as far off as a resume does; share what we learned
++        if (p.kind == "start" && corrections == 0) seekLeadMs = startLeadMs
++        refineAllowed = p.refinable
++    }
++
++    private inline fun command(now: Long, what: String, cooldownMs: Long, action: () -> Unit) {
++        action()
++        lastCommandAt = now
++        lastCommandKind = when {
++            what.startsWith("pause") -> "pause"
++            what.startsWith("play") || what.startsWith("resume") -> "play"
++            else -> "seek"
++        }
++        cooldownUntil = now + cooldownMs
++        expectLocal = null
++        lastAction = what
++        log("follower: $what")
++    }
++
++    /**
++     * Notice play/pause/seek done with the follower's own remote (not by us) and forward it to the
++     * master, so either remote controls both screens.
++     */
++    private fun detectUserAction(now: Long, local: PlayerState, ms: MasterState): Boolean {
++        // Compare stable (non-buffering) states only: pressing play usually shows a moment of
++        // buffering before playback runs.
++        if (local.buffering) { bufferedSinceExpect = true; return false }
++        val prev = expectLocal
++        val seekComparable = !bufferedSinceExpect && now - expectLocalAt < 1_000
++        expectLocal = local
++        expectLocalAt = now
++        bufferedSinceExpect = false
++        if (prev == null || !settings.followerCanControl) return false
++        // A change our own last command explains is not a user action.
++        val recent = now - lastCommandAt < 2_000
++        val ourPlay = recent && lastCommandKind == "play"
++        val ourPause = recent && lastCommandKind == "pause"
++        val ourSeek = recent && (lastCommandKind == "seek" || lastCommandKind == "play")
++        val masterRunning = ms.playing && !ms.buffering
++        val toMaster = { p: Long -> max(0L, p - followerOffset()) }
++        when {
++            prev.playing && !local.playing && masterRunning && !ourPause -> {
++                send(Msg.of("cmd", "a" to "pause"))
++                lastAction = "Pause pressed here → master"
++            }
++            !prev.playing && local.playing && !masterRunning && !ourPlay -> {
++                send(Msg.of("cmd", "a" to "play"))
++                lastAction = "Play pressed here → master"
++            }
++            seekComparable && !ourSeek && abs(local.positionAt(now) - prev.positionAt(now)) > 2_500 -> {
++                send(Msg.of("cmd", "a" to "seek", "pos" to toMaster(local.positionAt(now))))
++                lastAction = "Seek here → master"
++            }
++            else -> return false
++        }
++        log("follower: $lastAction")
++        // Give the master time to act and send its new state before we correct anything.
++        cooldownUntil = now + 1_500
++        return true
++    }
++
++    private fun reportFollowerStatus(now: Long, local: PlayerState) {
++        val bufferingChanged = lastReportedBuffering != local.buffering
++        if (!bufferingChanged && now - lastFollowerStatusAt < 1_000) return
++        lastFollowerStatusAt = now
++        lastReportedBuffering = local.buffering
++        send(
++            Msg.of(
++                "fs", "av" to local.available, "bf" to local.buffering, "pl" to local.playing,
++                "pos" to local.positionAt(now), "dr" to (lastDrift ?: 0L), "ti" to local.title.take(120),
++                "sb" to (local.buffering && now - lastCommandAt < 5_000),
++            ),
++        )
++    }
++
++    // ----- status -----
++
++    private fun buildStatus(): SyncStatus {
++        val local = player.state()
++        val peerFound = if (role == Role.MASTER) peerStatus?.bool("av") == true else master?.available == true
++        return SyncStatus(
++            connected = connected,
++            peerName = peerName,
++            role = role,
++            timeSynced = timeSync.offsetMs != null,
++            rttMs = timeSync.bestRttMs ?: -1,
++            localPlayerFound = local.available,
++            localTitle = local.title,
++            peerPlayerFound = peerFound,
++            driftMs = if (role == Role.FOLLOWER) lastDrift else peerStatus?.long("dr")?.let { -it },
++            corrections = corrections,
++            lastAction = lastAction,
++            settings = settings,
++        )
++    }
++
++    private var lastPublished: SyncStatus? = null
++    private fun publish() {
++        val s = buildStatus()
++        if (s != lastPublished) {
++            lastPublished = s
++            onStatus(s)
++        }
++    }
++
++    companion object {
++        const val PROTOCOL_VERSION = 1
++        const val REFINE_THRESHOLD_MS = 120L
++        fun fmt(ms: Long): String {
++            val t = max(0L, ms) / 1000
++            return if (t >= 3600) "%d:%02d:%02d".format(t / 3600, t / 60 % 60, t % 60) else "%d:%02d".format(t / 60, t % 60)
++        }
++        fun signed(ms: Long) = (if (ms >= 0) "+" else "") + ms + " ms"
++    }
++}
++
++/**
++ * NTP-style clock offset estimation. Keeps the sample with the smallest round trip, which is the
++ * one least distorted by Wi-Fi jitter.
++ */
++class TimeSync {
++    private data class Sample(val offset: Long, val rtt: Long, val at: Long)
++    private val samples = ArrayDeque<Sample>()
++    private var nextPingAt = 0L
++    private var burstLeft = 0
++    private var pingId = 0
++
++    var offsetMs: Long? = null; private set
++    var bestRttMs: Long? = null; private set
++
++    fun reset() { samples.clear(); offsetMs = null; bestRttMs = null; burstLeft = 0; nextPingAt = 0 }
++
++    fun startBurst(now: Long) { burstLeft = 8; nextPingAt = now }
++
++    fun maybePing(now: Long): Msg? {
++        if (now < nextPingAt) return null
++        nextPingAt = now + if (burstLeft > 0) { burstLeft--; 150 } else 2_000
++        return Msg.of("ping", "id" to ++pingId, "t0" to now)
++    }
++
++    fun onPong(t0: Long, t1: Long, t2: Long, t3: Long) {
++        val rtt = (t3 - t0) - (t2 - t1)
++        if (rtt < 0 || rtt > 5_000) return
++        val offset = ((t1 - t0) + (t2 - t3)) / 2     // peer clock − local clock
++        samples.addLast(Sample(offset, rtt, t3))
++        while (samples.size > 16) samples.removeFirst()
++        val best = samples.minByOrNull { it.rtt }!!
++        offsetMs = best.offset
++        bestRttMs = best.rtt
++    }
++}
+diff --git a/composeApp/src/desktopMain/kotlin/app/duosync/desktop/DuoSyncDesktop.kt b/composeApp/src/desktopMain/kotlin/app/duosync/desktop/DuoSyncDesktop.kt
+new file mode 100644
+index 0000000..2158c4c
+--- /dev/null
++++ b/composeApp/src/desktopMain/kotlin/app/duosync/desktop/DuoSyncDesktop.kt
+@@ -0,0 +1,184 @@
++package app.duosync.desktop
++
++import app.duosync.core.Crypto
++import app.duosync.core.DuoSyncNode
++import app.duosync.core.Identity
++import app.duosync.core.MonoClock
++import app.duosync.core.Peer
++import app.duosync.core.PeerStore
++import app.duosync.core.PlayerAdapter
++import app.duosync.core.PlayerState
++import app.duosync.core.SyncSettings
++import java.io.Closeable
++import java.io.File
++import java.net.InetAddress
++import java.util.Properties
++
++/**
++ * DuoSync inside Nuvio Desktop. Nuvio calls [start] once at launch and [bind] while its player
++ * is on screen; everything else (pairing window, tray icon, network) lives here, independent of
++ * Nuvio's internals.
++ */
++object DuoSyncDesktop {
++
++    /** What Nuvio's mpv player reports, read fresh on each call. */
++    data class Snapshot(
++        val positionMs: Long,
++        val playing: Boolean,
++        val loading: Boolean,
++        val ended: Boolean,
++        val speed: Double,
++        val durationMs: Long,
++    )
++
++    private val clock = MonoClock.SYSTEM
++    private val player = DesktopPlayer()
++    @Volatile var node: DuoSyncNode? = null; private set
++    lateinit var store: FileStore; private set
++
++    @Synchronized
++    fun start(dataDir: File = defaultDataDir()) {
++        if (node != null) return
++        store = FileStore(File(dataDir, "duosync.properties"))
++        val n = DuoSyncNode(store.identity(), store, player, store.settings(), clock) { System.err.println("[DuoSync] $it") }
++        n.engine.onSettingsChanged = { store.saveSettings(it) }
++        node = n
++        n.start()
++        SyncWindow.installTray()
++    }
++
++    /**
++     * Connect Nuvio's player while it's on screen. Close the returned handle when the player goes.
++     * [read] returns null while the player is opening or being released.
++     */
++    fun bind(
++        play: () -> Unit,
++        pause: () -> Unit,
++        seekTo: (Long) -> Unit,
++        read: () -> Snapshot?,
++        title: () -> String,
++    ): Closeable {
++        val b = DesktopPlayer.Binding(play, pause, seekTo, read, title)
++        player.binding = b
++        player.onChanged?.invoke()
++        return Closeable {
++            if (player.binding === b) player.binding = null
++            player.onChanged?.invoke()
++        }
++    }
++
++    /** Nuvio's 250 ms player loop calls this so play/pause/buffering changes go out immediately. */
++    fun onPlayerTick() = player.pollForChanges()
++
++    fun showWindow() = SyncWindow.show()
++
++    private fun defaultDataDir(): File {
++        val base = System.getenv("APPDATA")?.let { File(it) } ?: File(System.getProperty("user.home"), ".config")
++        return File(base, "Nuvio").apply { mkdirs() }
++    }
++
++    /** [PlayerAdapter] over Nuvio Desktop's embedded mpv. Reads are direct, so samples are fresh. */
++    private class DesktopPlayer : PlayerAdapter {
++        class Binding(
++            val play: () -> Unit,
++            val pause: () -> Unit,
++            val seekTo: (Long) -> Unit,
++            val read: () -> Snapshot?,
++            val title: () -> String,
++        )
++
++        @Volatile var binding: Binding? = null
++        override var onChanged: (() -> Unit)? = null
++        private var last: PlayerState? = null
++
++        override fun state(): PlayerState {
++            val b = binding ?: return PlayerState.NONE
++            val now = MonoClock.SYSTEM.nowMs()
++            val s = runCatching { b.read() }.getOrNull() ?: return PlayerState(available = true, sampledAtMs = now, buffering = true)
++            return PlayerState(
++                available = true,
++                positionMs = s.positionMs.coerceAtLeast(0),
++                sampledAtMs = now,
++                // mpv reports "paused" separately from "loading"; while loading after a seek it
++                // still intends to play, which is what the engine needs to know.
++                playing = s.playing || (s.loading && last?.playing == true),
++                buffering = s.loading,
++                ended = s.ended,
++                speed = if (s.speed > 0) s.speed else 1.0,
++                durationMs = s.durationMs,
++                title = runCatching { b.title() }.getOrDefault(""),
++            )
++        }
++
++        fun pollForChanges() {
++            val s = state()
++            val l = last
++            last = s
++            if (l == null || l.playing != s.playing || l.buffering != s.buffering || l.available != s.available ||
++                kotlin.math.abs(s.positionAt(s.sampledAtMs) - l.positionAt(s.sampledAtMs)) > 1_500
++            ) onChanged?.invoke()
++        }
++
++        override fun play() { binding?.play?.invoke() }
++        override fun pause() { binding?.pause?.invoke() }
++        override fun seekTo(positionMs: Long) { binding?.seekTo?.invoke(positionMs.coerceAtLeast(0)) }
++    }
++
++    /** Identity, settings and paired devices in one small properties file. */
++    class FileStore(private val file: File) : PeerStore {
++        private val p = Properties().apply { if (file.exists()) file.inputStream().use { load(it) } }
++
++        @Synchronized private fun save() {
++            file.parentFile?.mkdirs()
++            val tmp = File(file.path + ".tmp")
++            tmp.outputStream().use { p.store(it, "DuoSync for Nuvio Desktop") }
++            if (!tmp.renameTo(file)) { file.delete(); tmp.renameTo(file) }
++        }
++
++        @Synchronized fun identity(): Identity {
++            val id = p.getProperty("deviceId") ?: Crypto.randomHex(8).also { p.setProperty("deviceId", it); save() }
++            val name = p.getProperty("name") ?: (runCatching { InetAddress.getLocalHost().hostName }.getOrNull() ?: "PC") + " (Nuvio Desktop)"
++            return Identity(id, name)
++        }
++
++        @Synchronized fun settings() = SyncSettings(
++            offsetMs = p.getProperty("off")?.toLongOrNull() ?: 0L,
++            aheadId = p.getProperty("ahead") ?: "",
++            driftThresholdMs = p.getProperty("thr")?.toLongOrNull() ?: 300L,
++            minCorrectionIntervalMs = p.getProperty("mci")?.toLongOrNull() ?: 3_000L,
++            pauseMasterWhileFollowerBuffers = p.getProperty("pfb") != "0",
++            followerCanControl = p.getProperty("fcc") != "0",
++            masterId = p.getProperty("master") ?: "",
++            rev = p.getProperty("rev")?.toLongOrNull() ?: 0L,
++        )
++
++        @Synchronized fun saveSettings(s: SyncSettings) {
++            p.setProperty("off", s.offsetMs.toString()); p.setProperty("ahead", s.aheadId)
++            p.setProperty("thr", s.driftThresholdMs.toString()); p.setProperty("mci", s.minCorrectionIntervalMs.toString())
++            p.setProperty("pfb", if (s.pauseMasterWhileFollowerBuffers) "1" else "0")
++            p.setProperty("fcc", if (s.followerCanControl) "1" else "0")
++            p.setProperty("master", s.masterId); p.setProperty("rev", s.rev.toString())
++            save()
++        }
++
++        @Synchronized override fun all(): List<Peer> =
++            p.stringPropertyNames().filter { it.startsWith("peer.") && it.endsWith(".secret") }.map { k ->
++                val id = k.removePrefix("peer.").removeSuffix(".secret")
++                Peer(id, p.getProperty("peer.$id.name") ?: "Device", p.getProperty(k), p.getProperty("peer.$id.host") ?: "",
++                    p.getProperty("peer.$id.port")?.toIntOrNull() ?: 0)
++            }.sortedBy { p.getProperty("peer.${it.deviceId}.seen")?.toLongOrNull() ?: 0L }
++
++        @Synchronized override fun put(peer: Peer) {
++            val k = "peer.${peer.deviceId}"
++            p.setProperty("$k.secret", peer.secretHex); p.setProperty("$k.name", peer.name)
++            p.setProperty("$k.host", peer.lastHost); p.setProperty("$k.port", peer.lastPort.toString())
++            p.setProperty("$k.seen", System.currentTimeMillis().toString())
++            save()
++        }
++
++        @Synchronized override fun remove(deviceId: String) {
++            p.stringPropertyNames().filter { it.startsWith("peer.$deviceId.") }.forEach { p.remove(it) }
++            save()
++        }
++    }
++}
+diff --git a/composeApp/src/desktopMain/kotlin/app/duosync/desktop/SyncWindow.kt b/composeApp/src/desktopMain/kotlin/app/duosync/desktop/SyncWindow.kt
+new file mode 100644
+index 0000000..9da0823
+--- /dev/null
++++ b/composeApp/src/desktopMain/kotlin/app/duosync/desktop/SyncWindow.kt
+@@ -0,0 +1,185 @@
++package app.duosync.desktop
++
++import app.duosync.core.DuoSyncNode
++import app.duosync.core.Role
++import java.awt.BorderLayout
++import java.awt.Color
++import java.awt.Dimension
++import java.awt.Font
++import java.awt.GridLayout
++import java.awt.SystemTray
++import java.awt.TrayIcon
++import java.awt.image.BufferedImage
++import javax.swing.BorderFactory
++import javax.swing.Box
++import javax.swing.BoxLayout
++import javax.swing.JButton
++import javax.swing.JCheckBox
++import javax.swing.JComponent
++import javax.swing.JFrame
++import javax.swing.JLabel
++import javax.swing.JOptionPane
++import javax.swing.JPanel
++import javax.swing.SwingUtilities
++import javax.swing.Timer
++import javax.swing.WindowConstants
++import kotlin.math.abs
++
++/**
++ * Small DuoSync window for Nuvio Desktop. Opened from the tray icon or Nuvio's Ctrl+Shift+D.
++ * Plain Swing so it works on top of Nuvio's player without touching Nuvio's Compose UI.
++ * Every control is keyboard-focusable (Tab / arrows / Enter / Space).
++ */
++object SyncWindow {
++    private var frame: JFrame? = null
++
++    fun installTray() {
++        if (!SystemTray.isSupported()) return
++        SwingUtilities.invokeLater {
++            runCatching {
++                val icon = TrayIcon(trayImage(), "DuoSync – two-device sync")
++                icon.isImageAutoSize = true
++                icon.addActionListener { show() }
++                SystemTray.getSystemTray().add(icon)
++            }
++        }
++    }
++
++    fun show() = SwingUtilities.invokeLater {
++        val f = frame ?: build().also { frame = it }
++        f.isVisible = true
++        f.toFront()
++        f.requestFocus()
++    }
++
++    private val bg = Color(0x10, 0x14, 0x18)
++    private val card = Color(0x1C, 0x23, 0x2B)
++    private val fg = Color(0xEC, 0xEF, 0xF1)
++    private val dim = Color(0x90, 0xA4, 0xAE)
++    private val accent = Color(0x4F, 0xC3, 0xF7)
++
++    private fun build(): JFrame {
++        val f = JFrame("DuoSync")
++        f.defaultCloseOperation = WindowConstants.HIDE_ON_CLOSE
++        f.isAlwaysOnTop = true
++        val root = JPanel().apply { layout = BoxLayout(this, BoxLayout.Y_AXIS); background = bg; border = BorderFactory.createEmptyBorder(14, 14, 14, 14) }
++
++        val status = label("", 18f, bold = true)
++        val detail = label("", 13f)
++        val nuvio = label("", 13f)
++        val drift = label("", 13f)
++        val action = label("", 12f, color = dim)
++        root.add(section(status, detail, nuvio, drift, action))
++
++        val role = label("", 13f)
++        val roleBtn = button("Control from this PC") { DuoSyncDesktop.node?.engine?.becomeMaster() }
++        root.add(section(label("Who controls playback", 15f, bold = true), role, roleBtn))
++
++        val offset = label("", 13f)
++        fun adj(d: Long) { DuoSyncDesktop.node?.engine?.let { it.adjustOffset(d); it.resyncNow() } }
++        val offBtns = JPanel(GridLayout(1, 6, 6, 0)).apply {
++            isOpaque = false
++            add(button("−1 s") { adj(-1000) }); add(button("−0.1 s") { adj(-100) })
++            add(button("+0.1 s") { adj(100) }); add(button("+1 s") { adj(1000) })
++            add(button("Reset") { DuoSyncDesktop.node?.engine?.let { it.setLocalOffset(0); it.resyncNow() } })
++            add(button("Resync") { DuoSyncDesktop.node?.engine?.resyncNow() })
++        }
++        root.add(section(label("Timing offset", 15f, bold = true), offset, offBtns,
++            label("Use when the two versions don't line up (longer intro, logo, ads).", 12f, color = dim)))
++
++        val code = label(" ", 40f, bold = true, color = accent)
++        val codeHelp = label(" ", 12f, color = dim)
++        val paired = label("", 13f)
++        val pairBtn = button("Show pairing code") {
++            val n = DuoSyncDesktop.node ?: return@button
++            code.text = n.startPairing()
++            codeHelp.text = "<html>On your phone: DuoSync → \"Enter the code instead\".<br>PC address: ${DuoSyncNode.localIpv4() ?: "?"} · valid 5 minutes</html>"
++        }
++        val forgetBtn = button("Forget paired device") {
++            val n = DuoSyncDesktop.node ?: return@button
++            val peers = DuoSyncDesktop.store.all()
++            if (peers.isEmpty()) return@button
++            val pick = JOptionPane.showInputDialog(f, "Forget which device?", "DuoSync", JOptionPane.QUESTION_MESSAGE, null,
++                peers.map { it.name }.toTypedArray(), peers.last().name) ?: return@button
++            peers.firstOrNull { it.name == pick }?.let { n.forget(it.deviceId) }
++        }
++        root.add(section(label("Pairing", 15f, bold = true), paired, pairBtn, code, codeHelp, forgetBtn))
++
++        val optPause = JCheckBox("Pause the controlling device while the other one buffers").also { style(it) }
++        val optRemote = JCheckBox("Let the following device's remote control both").also { style(it) }
++        optPause.addActionListener { DuoSyncDesktop.node?.engine?.let { e -> e.updateSettings(e.settings.copy(pauseMasterWhileFollowerBuffers = optPause.isSelected)) } }
++        optRemote.addActionListener { DuoSyncDesktop.node?.engine?.let { e -> e.updateSettings(e.settings.copy(followerCanControl = optRemote.isSelected)) } }
++        root.add(section(label("Options", 15f, bold = true), optPause, optRemote))
++
++        fun render() {
++            val n = DuoSyncDesktop.node ?: return
++            val st = n.engine.status()
++            val peers = DuoSyncDesktop.store.all()
++            status.text = when {
++                st.connected -> "Connected to ${st.peerName}"
++                peers.isEmpty() -> "Not paired yet"
++                else -> "Looking for ${peers.last().name}…"
++            }
++            detail.text = if (st.connected) (if (st.timeSynced) "Clocks synced (round trip ${st.rttMs} ms)" else "Syncing clocks…") else ""
++            nuvio.text = if (st.localPlayerFound) "Nuvio: playing ${st.localTitle.ifBlank { "video" }}" else "Nuvio: start a video to sync"
++            drift.text = st.driftMs?.takeIf { st.connected && st.localPlayerFound && st.peerPlayerFound }?.let {
++                val who = if (st.role == Role.FOLLOWER) "This PC" else st.peerName
++                "Timing: " + (if (abs(it) < 60) "in sync" else "$who ${if (it > 0) "ahead" else "behind"} by ${abs(it)} ms") + " · ${st.corrections} corrections"
++            } ?: " "
++            action.text = st.lastAction.ifBlank { " " }
++            role.text = when {
++                st.settings.masterId.isEmpty() -> "Nobody is in control yet."
++                st.role == Role.MASTER -> "This PC is in control; the other device follows."
++                else -> "This PC follows ${st.peerName.ifBlank { "the other device" }}."
++            }
++            roleBtn.isVisible = st.role != Role.MASTER
++            val off = n.engine.localOffsetMs()
++            offset.text = when {
++                off == 0L -> "No offset"
++                off > 0 -> "This PC's video runs %.1f s ahead".format(off / 1000.0)
++                else -> "This PC's video runs %.1f s behind".format(-off / 1000.0)
++            }
++            paired.text = if (peers.isEmpty()) "Not paired with anything yet." else "Paired with: " + peers.joinToString { it.name }
++            if (st.connected) { code.text = " "; codeHelp.text = " " }
++            optPause.isSelected = st.settings.pauseMasterWhileFollowerBuffers
++            optRemote.isSelected = st.settings.followerCanControl
++        }
++        Timer(500) { if (f.isVisible) render() }.start()
++        render()
++
++        f.contentPane = javax.swing.JScrollPane(root).apply { border = null; viewport.background = bg }
++        f.size = Dimension(560, 760)
++        f.setLocationRelativeTo(null)
++        return f
++    }
++
++    private fun section(vararg c: JComponent) = JPanel().apply {
++        layout = BoxLayout(this, BoxLayout.Y_AXIS)
++        background = card
++        border = BorderFactory.createEmptyBorder(10, 12, 10, 12)
++        alignmentX = 0f
++        c.forEach { it.alignmentX = 0f; add(it); add(Box.createVerticalStrut(4)) }
++    }.let { p -> JPanel(BorderLayout()).apply { isOpaque = false; border = BorderFactory.createEmptyBorder(0, 0, 10, 0); add(p); alignmentX = 0f } }
++
++    private fun label(t: String, size: Float, bold: Boolean = false, color: Color = fg) = JLabel(t).apply {
++        foreground = color
++        font = font.deriveFont(if (bold) Font.BOLD else Font.PLAIN, size)
++    }
++
++    private fun button(t: String, onClick: () -> Unit) = JButton(t).apply {
++        isFocusable = true
++        addActionListener { onClick() }
++    }
++
++    private fun style(c: JCheckBox) { c.isOpaque = false; c.foreground = fg; c.isFocusable = true }
++
++    private fun trayImage(): BufferedImage {
++        val img = BufferedImage(32, 32, BufferedImage.TYPE_INT_ARGB)
++        val g = img.createGraphics()
++        g.color = accent; g.fillRect(2, 6, 18, 12)
++        g.color = fg; g.fillRect(16, 14, 14, 16)
++        g.color = bg; g.fillRect(18, 16, 10, 12)
++        g.dispose()
++        return img
++    }
++}
+diff --git a/composeApp/src/desktopMain/kotlin/com/nuvio/app/Main.kt b/composeApp/src/desktopMain/kotlin/com/nuvio/app/Main.kt
+index e52376d..25709ab 100644
+--- a/composeApp/src/desktopMain/kotlin/com/nuvio/app/Main.kt
++++ b/composeApp/src/desktopMain/kotlin/com/nuvio/app/Main.kt
+@@ -81,6 +81,9 @@ fun main(args: Array<String>) {
+     AppIconRepository.ensureLoaded()
+     AutoSyncPreferencesDesktop.initialize()
+     DiscordPresenceManager.start()
++    // DuoSync: keeps this PC's Nuvio player in step with Nuvio on a phone / Android TV.
++    runCatching { app.duosync.desktop.DuoSyncDesktop.start() }
++        .onFailure { System.err.println("DuoSync failed to start: $it") }
+ 
+     application {
+         val appIconState by AppIconRepository.state.collectAsState()
+diff --git a/composeApp/src/desktopMain/kotlin/com/nuvio/app/features/player/PlayerEngine.desktop.kt b/composeApp/src/desktopMain/kotlin/com/nuvio/app/features/player/PlayerEngine.desktop.kt
+index 0e5e5d0..c763324 100644
+--- a/composeApp/src/desktopMain/kotlin/com/nuvio/app/features/player/PlayerEngine.desktop.kt
++++ b/composeApp/src/desktopMain/kotlin/com/nuvio/app/features/player/PlayerEngine.desktop.kt
+@@ -140,6 +140,29 @@ private fun NativePlayerSurface(
+     val platformDensity = LocalNuvioPlatformDensity.current
+     val host = remember { NativePlayerHost() }
+     val controller = remember(host) { NativePlayerController(host) }
++    // DuoSync: expose this player (position, play/pause/seek) to the sync engine while on screen.
++    val duoSyncTitle = remember { mutableStateOf("") }
++    DisposableEffect(controller) {
++        val binding = app.duosync.desktop.DuoSyncDesktop.bind(
++            play = { controller.play() },
++            pause = { controller.pause() },
++            seekTo = { positionMs -> controller.seekTo(positionMs) },
++            read = {
++                if (controller.isReleasing) null else controller.snapshot().let { s ->
++                    app.duosync.desktop.DuoSyncDesktop.Snapshot(
++                        positionMs = s.positionMs,
++                        playing = s.isPlaying,
++                        loading = s.isLoading,
++                        ended = s.isEnded,
++                        speed = s.playbackSpeed.toDouble(),
++                        durationMs = s.durationMs,
++                    )
++                }
++            },
++            title = { duoSyncTitle.value },
++        )
++        onDispose { binding.close() }
++    }
+     val hostFirstPaintComplete = remember { mutableStateOf(false) }
+     val hostFirstFullSizePaintComplete = remember { mutableStateOf(false) }
+     val playbackHeaders = remember(sourceHeaders) { sanitizePlaybackHeaders(sourceHeaders) }
+@@ -328,6 +351,7 @@ private fun NativePlayerSurface(
+     LaunchedEffect(controller) {
+         AppPresenceState.current.collect { snapshot ->
+             val player = snapshot as? PresenceSnapshot.Player
++            duoSyncTitle.value = listOfNotNull(player?.title, player?.episodeLabel).joinToString(" · ")
+             controller.setNowPlayingMetadata(player?.title, player?.episodeLabel, player?.posterUrl)
+             mprisPlayer?.setMetadata(player?.title, player?.episodeLabel, player?.posterUrl)
+         }
+@@ -347,6 +371,7 @@ private fun NativePlayerSurface(
+                 }
+                 onSnapshot(snapshot)
+                 mprisPlayer?.setPlaying(!paused)
++                withContext(Dispatchers.IO) { app.duosync.desktop.DuoSyncDesktop.onPlayerTick() }
+             }
+             delay(250L)
+         }
+-- 
+2.43.0
+

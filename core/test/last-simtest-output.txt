@@ -1,0 +1,40 @@
+PASS codec ? t=st&ti=Se%C3%B1or+%26+Co+%3D+100%25+%22ok%22%0A&pos=42&pl=1
+PASS wrong pairing code rejected ? Wrong pairing code
+PASS unpaired device rejected ? This device isn't paired yet ? pair it first
+PASS pairing with code ? both sides stored the same 256-bit key
+PASS authenticated message delivered ? t=hello2&x=1
+PASS reconnect with saved pairing (no code) ? auth with stored key
+PASS valid line accepted ? 
+PASS forged command rejected ? connection dropped on bad MAC
+PASS stranger with fake key rejected ? The other device forgot this pairing ? pair again
+PASS pairing URI round trip ? 
+PASS phone paired with TV over TCP ? peer=Shield
+PASS roles agreed ? phone=MASTER tv=FOLLOWER
+PASS clocks synced ? rtt=3 ms
+PASS TV starts when phone plays ? 
+PASS aligned after play ? max 17 ms, mean 16 ms
+PASS TV follows seek ? err 422 ms
+PASS aligned after seek ? max 13 ms, mean 12 ms
+PASS TV pauses when phone pauses ? 
+PASS paused at same spot ? err 15 ms
+PASS TV resumes ? 
+PASS aligned after resume ? max 8 ms, mean 7 ms
+PASS offset shared to phone ? phone sees itself 5.5 s behind
+PASS offset applied (TV 5.5 s ahead) ? max 4 ms, mean 3 ms; raw diff 5504 ms
+PASS phone pauses while TV buffers ? Paused while Shield buffers
+PASS phone resumes when TV ready ? Shield ready ? resumed
+PASS aligned after buffering ? max 4 ms, mean 3 ms
+PASS TV remote pause pauses phone ? Pause pressed here ? master
+PASS TV remote play resumes phone ? 
+PASS aligned after remote control ? err 2 ms
+PASS roles swapped ? 
+PASS phone follows TV seek ? err 153 ms
+PASS aligned with TV as master ? err 32 ms
+PASS auto-reconnect ? 
+PASS still aligned after reconnect ? err 33 ms
+  phone corrections=0 tv corrections=6
+PASS steady playback, TV clock 500 ppm off (30 s) ? max 41 ms, mean 32 ms, 0 corrective seeks
+PASS silent 700 ms slip detected and corrected ? err 170 ms after 1 seek(s)
+PASS aligned after slip ? max 10 ms, mean 8 ms
+
+ALL 37 CHECKS PASSED

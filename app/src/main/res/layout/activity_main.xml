@@ -1,0 +1,115 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- One scrolling column. Every control is a normal focusable widget, so a TV remote's D-pad
+     moves through them top to bottom and OK activates them. -->
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:id="@+id/root"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="@dimen/pad">
+
+        <TextView
+            style="@style/Title"
+            android:text="@string/app_name" />
+
+        <!-- ===== Status ===== -->
+        <LinearLayout style="@style/Card">
+            <TextView android:id="@+id/statusLine" style="@style/Big" android:text="@string/status_waiting" />
+            <TextView android:id="@+id/statusDetail" style="@style/Body" />
+            <TextView android:id="@+id/statusNuvio" style="@style/Body" />
+            <TextView android:id="@+id/statusDrift" style="@style/Body" />
+            <TextView android:id="@+id/statusAction" style="@style/Dim" />
+        </LinearLayout>
+
+        <!-- ===== Setup warning (notification access) ===== -->
+        <LinearLayout android:id="@+id/accessCard" style="@style/Card" android:visibility="gone">
+            <TextView style="@style/Big" android:text="@string/access_title" />
+            <TextView android:id="@+id/accessText" style="@style/Body" android:textIsSelectable="true" />
+            <Button android:id="@+id/accessButton" style="@style/Btn" android:text="@string/access_open" />
+        </LinearLayout>
+
+        <!-- ===== Control ===== -->
+        <LinearLayout style="@style/Card">
+            <TextView style="@style/Big" android:text="@string/control_title" />
+            <TextView android:id="@+id/roleText" style="@style/Body" />
+            <Button android:id="@+id/roleButton" style="@style/Btn" android:text="@string/make_master" />
+        </LinearLayout>
+
+        <!-- ===== Offset ===== -->
+        <LinearLayout style="@style/Card">
+            <TextView style="@style/Big" android:text="@string/offset_title" />
+            <TextView android:id="@+id/offsetText" style="@style/Body" />
+            <SeekBar
+                android:id="@+id/offsetSeek"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:max="1200"
+                android:progress="600"
+                android:focusable="true" />
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+                <Button android:id="@+id/offM1s" style="@style/SmallBtn" android:text="−1 s" />
+                <Button android:id="@+id/offM100" style="@style/SmallBtn" android:text="−0.1 s" />
+                <Button android:id="@+id/offP100" style="@style/SmallBtn" android:text="+0.1 s" />
+                <Button android:id="@+id/offP1s" style="@style/SmallBtn" android:text="+1 s" />
+            </LinearLayout>
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+                <Button android:id="@+id/offReset" style="@style/SmallBtn" android:text="@string/offset_reset" />
+                <Button android:id="@+id/resync" style="@style/SmallBtn" android:text="@string/resync" />
+            </LinearLayout>
+            <TextView style="@style/Dim" android:text="@string/offset_help" />
+        </LinearLayout>
+
+        <!-- ===== Pairing ===== -->
+        <LinearLayout style="@style/Card">
+            <TextView style="@style/Big" android:text="@string/pair_title" />
+            <TextView android:id="@+id/pairedList" style="@style/Body" />
+            <Button android:id="@+id/showCode" style="@style/Btn" android:text="@string/show_code" />
+            <LinearLayout
+                android:id="@+id/codeBox"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_horizontal"
+                android:orientation="vertical"
+                android:visibility="gone">
+                <TextView android:id="@+id/codeText" style="@style/Code" />
+                <ImageView
+                    android:id="@+id/qr"
+                    android:layout_width="220dp"
+                    android:layout_height="220dp"
+                    android:contentDescription="@string/qr_desc" />
+                <TextView android:id="@+id/codeHelp" style="@style/Dim" />
+            </LinearLayout>
+            <Button android:id="@+id/scanQr" style="@style/Btn" android:text="@string/scan_qr" />
+            <Button android:id="@+id/enterCode" style="@style/Btn" android:text="@string/enter_code" />
+            <Button android:id="@+id/forget" style="@style/Btn" android:text="@string/forget" />
+        </LinearLayout>
+
+        <!-- ===== Options ===== -->
+        <LinearLayout style="@style/Card">
+            <TextView style="@style/Big" android:text="@string/options_title" />
+            <CheckBox android:id="@+id/optPause" style="@style/Check" android:text="@string/opt_pause" />
+            <CheckBox android:id="@+id/optRemote" style="@style/Check" android:text="@string/opt_remote" />
+            <TextView android:id="@+id/thresholdText" style="@style/Body" />
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+                <Button android:id="@+id/thrDown" style="@style/SmallBtn" android:text="@string/thr_tighter" />
+                <Button android:id="@+id/thrUp" style="@style/SmallBtn" android:text="@string/thr_looser" />
+            </LinearLayout>
+            <Button android:id="@+id/stopStart" style="@style/Btn" android:text="@string/stop" />
+            <TextView android:id="@+id/about" style="@style/Dim" />
+        </LinearLayout>
+    </LinearLayout>
+</ScrollView>
