@@ -4,6 +4,9 @@ on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   android:
     runs-on: ubuntu-latest
@@ -62,4 +65,25 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Nuvio-Desktop-DuoSync-Windows
-          path: nuvio/composeApp/build/compose/**/*.msi
+          path: nuvio/composeApp/build/compose/release-msis/*.msi
+
+  release:
+    # Publishes both files on the repo's Releases page ("latest"), so the phone and the Shield
+    # can download the APK directly without signing in to GitHub.
+    needs: [android, nuvio-desktop-windows]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: dist }
+      - name: Publish rolling "latest" release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mv dist/DuoSync-apk/*.apk DuoSync.apk
+          mv dist/Nuvio-Desktop-DuoSync-Windows/*.msi Nuvio-Desktop-DuoSync-Windows-x64.msi
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest DuoSync.apk Nuvio-Desktop-DuoSync-Windows-x64.msi \
+            --title "DuoSync (latest build)" --target "${{ github.sha }}" \
+            --notes "DuoSync.apk: install on the phone and on the Shield. Nuvio-Desktop-DuoSync-Windows-x64.msi: Nuvio Desktop with DuoSync built in, for the GEEKOM. Built from ${{ github.sha }}."
